@@ -1,0 +1,172 @@
+name: Sign Windows files
+
+# Signs the Windows files of a build artifact with the Argon code-signing certificate.
+# The signing service accepts requests from this workflow only, so it must be called as a reusable workflow:
+#
+#   sign:
+#     needs: build
+#     permissions: { id-token: write, contents: read, attestations: write }
+#     uses: argon-chat/sign-action/.github/workflows/sign.yml@v1
+#     with: { artifact: windows }
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: Name of the artifact, uploaded earlier in this run, that holds the files to sign.
+        required: true
+        type: string
+      files:
+        description: Space-separated glob patterns, relative to the artifact root, of the files to sign.
+        default: "**/*.exe **/*.msi **/*.msix"
+        type: string
+      signed-artifact:
+        description: Name of the artifact to upload with the signed files. Defaults to "<artifact>-signed".
+        default: ""
+        type: string
+      timestamp-url:
+        description: RFC 3161 timestamp service.
+        default: http://timestamp.digicert.com
+        type: string
+    outputs:
+      artifact:
+        description: Name of the artifact that holds the signed files.
+        value: ${{ jobs.sign.outputs.artifact }}
+
+permissions: {}
+
+jobs:
+  sign:
+    name: Sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      id-token: write # proves to the signing service which repository, tag and workflow this run is
+      contents: read
+      attestations: write # build provenance for the signed files
+    outputs:
+      artifact: ${{ steps.names.outputs.signed }}
+    env:
+      SIGN_SERVICE: https://prov-sign.argon.gl
+      JSIGN_VERSION: "7.7"
+      JSIGN_SHA256: 61045bff112a523422fc0a8aa90b45c3606666608ad07b180809adc25dea4db1
+    steps:
+      - id: names
+        env:
+          ARTIFACT: ${{ inputs.artifact }}
+          SIGNED: ${{ inputs.signed-artifact }}
+        run: echo "signed=${SIGNED:-$ARTIFACT-signed}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: artifact
+
+      - name: Sign
+        id: sign
+        env:
+          PATTERNS: ${{ inputs.files }}
+          TIMESTAMP_URL: ${{ inputs.timestamp-url }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+
+          # Calls the signing service and prints the response body. Fails the step with the service's own message.
+          request() {
+            local method=$1 path=$2 token=$3 body=${4:-} code args=()
+            [[ -n $body ]] && args=(-H "Content-Type: application/json" --data "$body")
+            code=$(curl -sS -o "$work/response" -w '%{http_code}' --max-time 60 --retry 2 -X "$method" \
+              -H "Authorization: Bearer $token" "${args[@]}" "$SIGN_SERVICE$path")
+            if [[ $code != 2* ]]; then
+              # stderr, because callers capture this function's stdout
+              echo "::error::Signing service: $(jq -r '.error.message // "request failed"' "$work/response" 2>/dev/null) (HTTP $code)" >&2
+              exit 1
+            fi
+            cat "$work/response"
+          }
+
+          cd artifact
+          shopt -s globstar nullglob nocaseglob
+          files=()
+          declare -A seen=()
+          read -ra patterns <<< "$PATTERNS"
+          for pattern in "${patterns[@]}"; do
+            # Unquoted on purpose: the pattern expands here, and matches with spaces stay whole.
+            for file in $pattern; do
+              if [[ -f $file && -z ${seen[$file]:-} ]]; then
+                seen[$file]=1
+                files+=("$file")
+              fi
+            done
+          done
+          shopt -u nullglob nocaseglob
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "::error::No files in the artifact match: $PATTERNS"
+            exit 1
+          fi
+
+          manifest() {
+            for file in "${files[@]}"; do
+              jq -n --arg name "$(basename "$file")" --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" '{name: $name, sha256: $sha256}'
+            done | jq -cs '{files: .}'
+          }
+
+          oidc=$(curl -sS --fail --max-time 30 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$SIGN_SERVICE" | jq -r .value)
+          echo "::add-mask::$oidc"
+
+          session=$(request POST /v1/sessions "$oidc" "$(manifest)")
+          token=$(jq -r .token <<< "$session")
+          echo "::add-mask::$token"
+          status=$(jq -r .status <<< "$session")
+          certificate=$(jq -r .certificate <<< "$session")
+
+          if [[ $status == pending ]]; then
+            echo "::notice::This run's workflow file is new or changed and waits for approval by the certificate owner."
+          fi
+          while [[ $status == pending ]]; do
+            sleep 20
+            status=$(request GET /v1/sessions/current "$token" | jq -r .status)
+          done
+          if [[ $status != active ]]; then
+            echo "::error::The signing request was not approved (status: $status)."
+            exit 1
+          fi
+
+          curl -sSL --fail --max-time 120 -o "$work/jsign.jar" \
+            "https://github.com/ebourg/jsign/releases/download/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
+          echo "$JSIGN_SHA256  $work/jsign.jar" | sha256sum --check --quiet
+          curl -sS --fail --max-time 30 -o "$work/chain.pem" "$SIGN_SERVICE/v1/chain"
+
+          # To Jsign the signing service is an Azure Key Vault and the session token is its access token.
+          export SIGN_SESSION=$token
+          for file in "${files[@]}"; do
+            java -jar "$work/jsign.jar" --storetype AZUREKEYVAULT --keystore "$SIGN_SERVICE" --alias "$certificate" \
+              --storepass env:SIGN_SESSION --certfile "$work/chain.pem" --alg SHA-256 \
+              --tsaurl "$TIMESTAMP_URL" --tsmode RFC3161 --tsretries 3 "$file"
+          done
+
+          request POST /v1/sessions/finalize "$token" "$(manifest)" > /dev/null
+
+          {
+            echo "paths<<END_OF_PATHS"
+            for file in "${files[@]}"; do echo "artifact/$file"; done
+            echo "END_OF_PATHS"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Signed files"
+            echo
+            echo "| File | SHA-256 |"
+            echo "| --- | --- |"
+            for file in "${files[@]}"; do echo "| \`$file\` | \`$(sha256sum "$file" | cut -d' ' -f1)\` |"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.sign.outputs.paths }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.names.outputs.signed }}
+          path: artifact
+          if-no-files-found: error

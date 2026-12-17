@@ -1,0 +1,64 @@
+# sign-action
+
+A reusable GitHub Actions workflow that signs the Windows files of your release (Authenticode) with the Argon
+code-signing certificate. It works only for repositories that Argon has enrolled.
+
+## Usage
+
+Build your files, upload them as an artifact, then call the workflow from a job in the same run.
+
+```yaml
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: ./build.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/
+
+  sign:
+    needs: build
+    permissions:
+      id-token: write
+      contents: read
+      attestations: write
+    uses: argon-chat/sign-action/.github/workflows/sign.yml@v1
+    with:
+      artifact: windows
+
+  release:
+    needs: sign
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.sign.outputs.artifact }}
+```
+
+The signed artifact has the same layout as the one you uploaded, with the matching files signed in place.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `artifact` | required | Artifact that holds the files to sign. |
+| `files` | `**/*.exe **/*.msi **/*.msix` | Space-separated glob patterns of the files to sign. |
+| `signed-artifact` | `<artifact>-signed` | Name of the artifact with the signed files. |
+| `timestamp-url` | `http://timestamp.digicert.com` | RFC 3161 timestamp service. |
+
+## Rules
+
+- Reference the workflow as `@v1`. Other refs are refused.
+- Signing runs only for version tags (`v*`) on `push` or `release`, in public repositories, on GitHub-hosted runners.
+- File names must be unique within one call and limited to letters, digits, spaces and `. _ - + @ ( )`.
+- The first run, and every run after you edit the workflow file that calls `sign.yml`, waits up to an hour for Argon
+  to approve that file. Later runs of an approved file sign straight away.
+- Each signed file gets a build provenance attestation. Check one with
+  `gh attestation verify app.exe --repo OWNER/NAME`.
+
+Your files are never uploaded to the signing service: it receives only their names and SHA-256 digests.
