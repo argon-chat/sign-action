@@ -60,7 +60,8 @@ The signed artifact has the same layout as the one you uploaded, with the matchi
 - File names must be unique within one call and limited to letters, digits, spaces and `. _ - + @ ( )`.
 - One call signs at most 20 files, and a project at most 100 files a day. A run may call the workflow more than once.
 - The first run, and every run after you edit the workflow file that calls `sign.yml`, waits up to an hour for Argon
-  to approve that file. Later runs of an approved file sign straight away.
+  to approve that file. Later runs of an approved file sign straight away. To have a changed file approved ahead of
+  a release, push a pre-release tag such as `v1.2.3-rc1` first.
 - Each signed file gets a build provenance attestation. Check one with
   `gh attestation verify app.exe --repo OWNER/NAME`.
 
