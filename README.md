@@ -55,7 +55,10 @@ The signed artifact has the same layout as the one you uploaded, with the matchi
 
 - Reference the workflow as `@v1`. Other refs are refused.
 - Signing runs only for version tags (`v*`) on `push` or `release`, in public repositories, on GitHub-hosted runners.
+- The service signs `.exe`, `.dll`, `.msi` and `.msix` files. DLLs are not in the default patterns: to sign them, set
+  `files` to `**/*.exe **/*.dll`.
 - File names must be unique within one call and limited to letters, digits, spaces and `. _ - + @ ( )`.
+- One call signs at most 20 files, and a project at most 100 files a day. A run may call the workflow more than once.
 - The first run, and every run after you edit the workflow file that calls `sign.yml`, waits up to an hour for Argon
   to approve that file. Later runs of an approved file sign straight away.
 - Each signed file gets a build provenance attestation. Check one with
