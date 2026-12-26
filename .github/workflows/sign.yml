@@ -122,7 +122,7 @@ jobs:
           certificate=$(jq -r .certificate <<< "$session")
 
           if [[ $status == pending ]]; then
-            echo "::notice::This run's workflow file is new or changed and waits for approval by the certificate owner."
+            echo "::notice::$(jq -r '.reason // "The signing request waits for approval."' <<< "$session")"
           fi
           while [[ $status == pending ]]; do
             sleep 20
@@ -148,6 +148,16 @@ jobs:
 
           request POST /v1/sessions/finalize "$token" "$(manifest)" > /dev/null
 
+          # Projects with source review get the service's review record, attested below for the signed files.
+          attestation=$(request GET /v1/sessions/current "$token" | jq -c '.attestation // empty')
+          if [[ -n $attestation ]]; then
+            jq '.predicate' <<< "$attestation" > "$RUNNER_TEMP/source-review.json"
+            {
+              echo "review-type=$(jq -r .predicateType <<< "$attestation")"
+              echo "review-path=$RUNNER_TEMP/source-review.json"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
           {
             echo "paths<<END_OF_PATHS"
             for file in "${files[@]}"; do echo "artifact/$file"; done
@@ -164,6 +174,15 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.sign.outputs.paths }}
+
+      # Signed by this workflow's Sigstore identity and recorded in the public transparency log.
+      - name: Attest the source review
+        if: steps.sign.outputs.review-type != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ steps.sign.outputs.paths }}
+          predicate-type: ${{ steps.sign.outputs.review-type }}
+          predicate-path: ${{ steps.sign.outputs.review-path }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

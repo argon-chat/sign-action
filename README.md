@@ -64,5 +64,9 @@ The signed artifact has the same layout as the one you uploaded, with the matchi
   a release, push a pre-release tag such as `v1.2.3-rc1` first.
 - Each signed file gets a build provenance attestation. Check one with
   `gh attestation verify app.exe --repo OWNER/NAME`.
+- For projects whose source changes are reviewed before signing, the signed files also get an attestation of that
+  review (predicate type `https://prov-sign.argon.gl/attestations/source-review/v1`): the reviewed commit range, who
+  approved it, and the reviewer's summary and findings. Check it with
+  `gh attestation verify app.exe --repo OWNER/NAME --signer-workflow argon-chat/sign-action/.github/workflows/sign.yml --predicate-type https://prov-sign.argon.gl/attestations/source-review/v1`.
 
 Your files are never uploaded to the signing service: it receives only their names and SHA-256 digests.
